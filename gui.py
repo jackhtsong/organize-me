@@ -1,252 +1,513 @@
 #!/usr/bin/env python3
-"""Simple native desktop GUI (Tkinter) for the Folder Organizer Agent."""
+"""Minimal flat dark-gray monospace desktop GUI (Tkinter) for the Folder Organizer Agent."""
 
 import sys
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import font as tkfont
+    from tkinter import messagebox, ttk
 except ImportError as exc:
     ver = f"{sys.version_info.major}.{sys.version_info.minor}"
     print(
-        f"Tkinter is not available in this Python ({ver}) installation.\n"
-        f"On macOS with Homebrew, install it with:\n"
+        f"tkinter is not available in this python ({ver}) installation.\n"
+        f"on macos with homebrew, install it with:\n"
         f"  brew install python-tk@{ver}\n"
-        f"Original error: {exc}",
+        f"original error: {exc}",
         file=sys.stderr,
     )
     sys.exit(1)
 
-from organizer.agent import PlanItem, _extract_model_name, _get_ollama, run_agent
+from organizer.agent import PlanItem, run_agent
 from organizer.executor import UNDO_LOG_NAME, execute_plan, undo_last_run
+
+DEFAULT_MODEL = "qwen2.5:7b"
+DUMMY_TAG = "__dummy__"
+
+# Uniform flat dark-gray palette (no borders, no highlight bars)
+BG = "#1E1E1E"
+INPUT_BG = "#2A2A2A"
+TEXT = "#E6E6E6"
+MUTED = "#8A8A8A"
+DISABLED_FG = "#505050"
+
+FONT_CANDIDATES = (
+    "JetBrains Mono",
+    "SF Mono",
+    "SFMono-Regular",
+    "Menlo",
+    "Monaco",
+    "Courier",
+)
+
+
+def _pick_mono_family(root: tk.Tk) -> str:
+    available = {f.lower(): f for f in tkfont.families(root)}
+    for name in FONT_CANDIDATES:
+        if name.lower() in available:
+            return available[name.lower()]
+    return "Menlo"
+
+
+def _list_subdirs(path: Path) -> list[Path]:
+    try:
+        return sorted(
+            (p for p in path.iterdir() if not p.name.startswith(".") and p.is_dir()),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return []
+
+
+def _has_subdirs(path: Path) -> bool:
+    try:
+        return any(not p.name.startswith(".") and p.is_dir() for p in path.iterdir())
+    except OSError:
+        return False
+
+
+class FlatButton(tk.Label):
+    """Borderless flat text button with no background highlight."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command: Callable[[], None],
+        font: tuple[str, int],
+        padx: int = 10,
+        pady: int = 4,
+    ) -> None:
+        self._command = command
+        self._enabled = True
+
+        super().__init__(
+            parent,
+            text=text.lower(),
+            bg=BG,
+            fg=TEXT,
+            font=font,
+            padx=padx,
+            pady=pady,
+            cursor="hand2",
+        )
+        self.bind("<Button-1>", self._on_click)
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        if enabled:
+            self.configure(fg=TEXT, cursor="hand2")
+        else:
+            self.configure(fg=DISABLED_FG, cursor="arrow")
+
+    def _on_click(self, _event: tk.Event) -> None:
+        if self._enabled:
+            self._command()
 
 
 class OrganizerApp(tk.Tk):
-    """Native desktop window for previewing, approving, executing, and undoing plans."""
-
     def __init__(self) -> None:
         super().__init__()
-        self.title("Folder Organizer Agent")
-        self.geometry("920x600")
-        self.minsize(740, 460)
+        self.title("folder organizer")
+        self.geometry("840x580")
+        self.minsize(640, 440)
+        self.configure(bg=BG)
 
+        family = _pick_mono_family(self)
+        self.font_ui = (family, 12)
+        self.font_small = (family, 11)
+
+        self.selected_dir: Path = Path.home()
         self.plan: list[PlanItem] = []
         self.checked: list[bool] = []
         self._busy = False
+        self._node_paths: dict[str, Path] = {}
 
-        self.target_var = tk.StringVar(value=str(Path.home() / "Downloads"))
-        self.instruction_var = tk.StringVar()
-        self.model_var = tk.StringVar(value="qwen2.5:7b")
-        self.limit_var = tk.IntVar(value=25)
-        self.status_var = tk.StringVar(value="Ready. Pick a folder and click Analyze & Plan.")
+        self._configure_flat_styles()
+        self._build_tabs_header()
 
-        self._build_ui()
+        self.body = tk.Frame(self, bg=BG)
+        self.body.pack(fill=tk.BOTH, expand=True, padx=18, pady=(10, 18))
+
+        self.browse_tab = tk.Frame(self.body, bg=BG)
+        self.plan_tab = tk.Frame(self.body, bg=BG)
+
+        self._build_browse_tab()
+        self._build_plan_tab()
+        self._show_tab("browse")
+
+    def _configure_flat_styles(self) -> None:
+        style = ttk.Style(self)
+        style.theme_use("clam")
+
+        # Folder tree: no highlight bar or border, selected folder turns bright text
+        style.configure(
+            "Folder.Treeview",
+            background=BG,
+            fieldbackground=BG,
+            foreground=MUTED,
+            borderwidth=0,
+            bordercolor=BG,
+            lightcolor=BG,
+            darkcolor=BG,
+            focuscolor=BG,
+            relief="flat",
+            rowheight=26,
+            font=self.font_ui,
+        )
+        style.map(
+            "Folder.Treeview",
+            background=[("selected", BG)],
+            foreground=[("selected", TEXT)],
+            bordercolor=[("focus", BG)],
+            lightcolor=[("focus", BG)],
+            darkcolor=[("focus", BG)],
+        )
+        style.layout("Folder.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.layout(
+            "Folder.Treeview.Item",
+            [
+                (
+                    "Treeitem.padding",
+                    {
+                        "sticky": "nswe",
+                        "children": [
+                            ("Treeitem.indicator", {"side": "left", "sticky": ""}),
+                            ("Treeitem.image", {"side": "left", "sticky": ""}),
+                            ("Treeitem.text", {"side": "left", "sticky": ""}),
+                        ],
+                    },
+                )
+            ],
+        )
+
+        # Plan tree: no highlight bar or border at all, only [x] / [ ] toggles
+        style.configure(
+            "Plan.Treeview",
+            background=BG,
+            fieldbackground=BG,
+            foreground=TEXT,
+            borderwidth=0,
+            bordercolor=BG,
+            lightcolor=BG,
+            darkcolor=BG,
+            focuscolor=BG,
+            relief="flat",
+            rowheight=26,
+            font=self.font_ui,
+        )
+        style.map(
+            "Plan.Treeview",
+            background=[("selected", BG)],
+            foreground=[("selected", TEXT)],
+            bordercolor=[("focus", BG)],
+            lightcolor=[("focus", BG)],
+            darkcolor=[("focus", BG)],
+        )
+        style.configure(
+            "Plan.Treeview.Heading",
+            background=BG,
+            foreground=MUTED,
+            borderwidth=0,
+            relief="flat",
+            font=self.font_small,
+            padding=(4, 6),
+        )
+        style.map(
+            "Plan.Treeview.Heading",
+            background=[("active", BG)],
+            foreground=[("active", MUTED)],
+        )
+        style.layout("Plan.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+
+    def _build_tabs_header(self) -> None:
+        bar = tk.Frame(self, bg=BG)
+        bar.pack(fill=tk.X, padx=18, pady=(16, 4))
+
+        self._tab_labels: dict[str, tk.Label] = {}
+
+        for key, title in [("browse", "select folder"), ("plan", "plan")]:
+            lbl = tk.Label(
+                bar,
+                text=title,
+                bg=BG,
+                fg=MUTED,
+                font=self.font_ui,
+                pady=4,
+                cursor="hand2",
+            )
+            lbl.pack(side=tk.LEFT, padx=(0, 22))
+            lbl.bind("<Button-1>", lambda _e, k=key: self._show_tab(k))
+            self._tab_labels[key] = lbl
+
+    def _show_tab(self, key: str) -> None:
+        self.browse_tab.pack_forget()
+        self.plan_tab.pack_forget()
+
+        if key == "browse":
+            self.browse_tab.pack(fill=tk.BOTH, expand=True)
+        else:
+            self.plan_tab.pack(fill=tk.BOTH, expand=True)
+
+        for k in ("browse", "plan"):
+            self._tab_labels[k].configure(fg=TEXT if k == key else MUTED)
+
+    # ------------------------------------------------------------------
+    # Tab 1: Folder Tree starting in Path.home()
+    # ------------------------------------------------------------------
+
+    def _build_browse_tab(self) -> None:
+        self.highlighted_var = tk.StringVar(value=str(Path.home()))
+
+        self.folder_tree = ttk.Treeview(
+            self.browse_tab,
+            show="tree",
+            selectmode="none",
+            style="Folder.Treeview",
+            takefocus=False,
+        )
+        self.folder_tree.tag_configure("active", foreground=TEXT, background=BG)
+        self.folder_tree.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+
+        self.folder_tree.bind("<Button-1>", self._on_folder_click)
+
+        self._selected_node_id: Optional[str] = None
+        home = Path.home()
+        root_id = self._insert_folder("", home, open_node=True)
+        self._populate_children(root_id)
+        self._set_selected_node(root_id)
+
+        footer = tk.Frame(self.browse_tab, bg=BG)
+        footer.pack(fill=tk.X, pady=(12, 0))
+
+        tk.Label(
+            footer,
+            textvariable=self.highlighted_var,
+            bg=BG,
+            fg=MUTED,
+            font=self.font_small,
+            anchor=tk.W,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self.select_btn = FlatButton(footer, text="select", command=self._select_folder, font=self.font_ui)
+        self.select_btn.pack(side=tk.RIGHT)
+
+    def _insert_folder(self, parent_id: str, path: Path, open_node: bool = False) -> str:
+        label = str(path) if not parent_id else path.name
+        node_id = self.folder_tree.insert(parent_id, tk.END, text=label, open=open_node)
+        self._node_paths[node_id] = path
+        if not open_node and _has_subdirs(path):
+            self.folder_tree.insert(node_id, tk.END, text="...", tags=(DUMMY_TAG,))
+        return node_id
+
+    def _populate_children(self, node_id: str) -> None:
+        children = self.folder_tree.get_children(node_id)
+        if children and DUMMY_TAG in self.folder_tree.item(children[0], "tags"):
+            self.folder_tree.delete(children[0])
+        elif children:
+            return
+
+        path = self._node_paths.get(node_id)
+        if path is None:
+            return
+        for subdir in _list_subdirs(path):
+            self._insert_folder(node_id, subdir)
+
+    def _set_selected_node(self, node_id: str) -> None:
+        if self._selected_node_id and self.folder_tree.exists(self._selected_node_id):
+            old_tags = tuple(
+                t for t in self.folder_tree.item(self._selected_node_id, "tags") if t != "active"
+            )
+            self.folder_tree.item(self._selected_node_id, tags=old_tags)
+
+        self._selected_node_id = node_id
+        cur_tags = tuple(self.folder_tree.item(node_id, "tags"))
+        if "active" not in cur_tags:
+            self.folder_tree.item(node_id, tags=cur_tags + ("active",))
+        if node_id in self._node_paths:
+            self.highlighted_var.set(str(self._node_paths[node_id]))
+
+    def _on_folder_click(self, event: tk.Event) -> str:
+        row_id = self.folder_tree.identify_row(event.y)
+        if not row_id or row_id not in self._node_paths:
+            return "break"
+
+        element = self.folder_tree.identify_element(event.x, event.y)
+        if "indicator" in element:
+            is_open = bool(self.folder_tree.item(row_id, "open"))
+            if not is_open:
+                self._populate_children(row_id)
+            self.folder_tree.item(row_id, open=not is_open)
+        else:
+            self._set_selected_node(row_id)
+
+        self.folder_tree.focus("")
+        return "break"
+
+    def _select_folder(self) -> None:
+        node_id = self._selected_node_id
+        if not node_id or node_id not in self._node_paths:
+            return
+        self.selected_dir = self._node_paths[node_id]
+        self.selected_label_var.set(str(self.selected_dir))
+        self._show_tab("plan")
         self._refresh_undo_button()
-        self._load_models_async()
+        self._start_plan()
 
-    def _build_ui(self) -> None:
-        container = ttk.Frame(self, padding=12)
-        container.pack(fill=tk.BOTH, expand=True)
+    # ------------------------------------------------------------------
+    # Tab 2: Plan, Tool Trace, Apply, and Undo
+    # ------------------------------------------------------------------
 
-        # --- Configuration Form ---
-        form = ttk.LabelFrame(container, text="Settings", padding=10)
-        form.pack(fill=tk.X, pady=(0, 10))
-        form.columnconfigure(1, weight=1)
+    def _build_plan_tab(self) -> None:
+        self.selected_label_var = tk.StringVar(value=str(self.selected_dir))
+        self.instruction_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="select a folder to generate a plan.")
 
-        # Target folder row
-        ttk.Label(form, text="Target Folder:").grid(row=0, column=0, sticky=tk.W, padx=(0, 8), pady=4)
-        target_entry = ttk.Entry(form, textvariable=self.target_var)
-        target_entry.grid(row=0, column=1, sticky=tk.EW, pady=4)
-        self.target_var.trace_add("write", lambda *_: self._refresh_undo_button())
-        self.browse_btn = ttk.Button(form, text="Browse...", command=self._browse_folder)
-        self.browse_btn.grid(row=0, column=2, padx=(8, 0), pady=4)
+        top = tk.Frame(self.plan_tab, bg=BG)
+        top.pack(fill=tk.X, pady=(6, 12))
+        top.columnconfigure(1, weight=1)
 
-        # Instruction row
-        ttk.Label(form, text="Instruction:").grid(row=1, column=0, sticky=tk.W, padx=(0, 8), pady=4)
-        instruction_entry = ttk.Entry(form, textvariable=self.instruction_var)
-        instruction_entry.grid(row=1, column=1, columnspan=2, sticky=tk.EW, pady=4)
+        tk.Label(top, text="folder", bg=BG, fg=MUTED, font=self.font_small).grid(
+            row=0, column=0, sticky=tk.W, padx=(0, 12), pady=4
+        )
+        tk.Label(
+            top,
+            textvariable=self.selected_label_var,
+            bg=BG,
+            fg=TEXT,
+            font=self.font_small,
+            anchor=tk.W,
+        ).grid(row=0, column=1, sticky=tk.EW, pady=4)
 
-        # Model + Limit row
-        ttk.Label(form, text="Ollama Model:").grid(row=2, column=0, sticky=tk.W, padx=(0, 8), pady=4)
-        opts_frame = ttk.Frame(form)
-        opts_frame.grid(row=2, column=1, columnspan=2, sticky=tk.EW, pady=4)
+        self.rerun_btn = FlatButton(
+            top, text="re-run", command=self._start_plan, font=self.font_small, padx=8, pady=4
+        )
+        self.rerun_btn.grid(row=0, column=2, padx=(10, 0), pady=4)
 
-        self.model_combo = ttk.Combobox(opts_frame, textvariable=self.model_var, width=28)
-        self.model_combo.pack(side=tk.LEFT)
+        tk.Label(top, text="custom rule", bg=BG, fg=MUTED, font=self.font_small).grid(
+            row=1, column=0, sticky=tk.W, padx=(0, 12), pady=4
+        )
+        entry_box = tk.Frame(top, bg=INPUT_BG, bd=0, highlightthickness=0)
+        entry_box.grid(row=1, column=1, columnspan=2, sticky=tk.EW, pady=4)
+        tk.Entry(
+            entry_box,
+            textvariable=self.instruction_var,
+            bg=INPUT_BG,
+            fg=TEXT,
+            insertbackground=TEXT,
+            selectbackground="#3A3A3A",
+            selectforeground=TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            font=self.font_ui,
+        ).pack(fill=tk.X, padx=8, pady=5)
 
-        ttk.Label(opts_frame, text="Max Files:").pack(side=tk.LEFT, padx=(18, 6))
-        self.limit_spin = ttk.Spinbox(opts_frame, from_=1, to=200, textvariable=self.limit_var, width=6)
-        self.limit_spin.pack(side=tk.LEFT)
+        # Plan table
+        tk.Label(
+            self.plan_tab,
+            text="proposed plan",
+            bg=BG,
+            fg=MUTED,
+            font=self.font_small,
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(6, 4))
 
-        # --- Action Bar ---
-        actions = ttk.Frame(container)
-        actions.pack(fill=tk.X, pady=(0, 8))
+        columns = ("keep", "source", "destination", "reason")
+        self.plan_tree = ttk.Treeview(
+            self.plan_tab,
+            columns=columns,
+            show="headings",
+            selectmode="none",
+            style="Plan.Treeview",
+            takefocus=False,
+        )
+        self.plan_tree.heading("keep", text="keep")
+        self.plan_tree.heading("source", text="source")
+        self.plan_tree.heading("destination", text="destination")
+        self.plan_tree.heading("reason", text="reason")
 
-        self.plan_btn = ttk.Button(actions, text="Analyze & Plan", command=self._start_plan)
-        self.plan_btn.pack(side=tk.LEFT)
+        self.plan_tree.column("keep", width=55, anchor=tk.CENTER, stretch=False)
+        self.plan_tree.column("source", width=190, anchor=tk.W)
+        self.plan_tree.column("destination", width=230, anchor=tk.W)
+        self.plan_tree.column("reason", width=260, anchor=tk.W)
+        self.plan_tree.pack(fill=tk.BOTH, expand=True)
+        self.plan_tree.bind("<Button-1>", self._on_plan_row_click)
 
-        self.select_all_btn = ttk.Button(actions, text="Select All", command=lambda: self._set_all(True), state=tk.DISABLED)
-        self.select_all_btn.pack(side=tk.LEFT, padx=(12, 4))
-
-        self.select_none_btn = ttk.Button(actions, text="Select None", command=lambda: self._set_all(False), state=tk.DISABLED)
-        self.select_none_btn.pack(side=tk.LEFT, padx=4)
-
-        self.undo_btn = ttk.Button(actions, text="Undo Last Run", command=self._undo_last_run)
-        self.undo_btn.pack(side=tk.RIGHT)
-
-        self.apply_btn = ttk.Button(actions, text="Apply Selected", command=self._apply_selected, state=tk.DISABLED)
-        self.apply_btn.pack(side=tk.RIGHT, padx=(0, 8))
-
-        # --- Plan Preview Table ---
-        table_frame = ttk.LabelFrame(container, text="Proposed Plan (click a row or press Space to toggle)", padding=6)
-        table_frame.pack(fill=tk.BOTH, expand=True)
-
-        columns = ("include", "num", "source", "destination", "reason")
-        self.tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
-        self.tree.heading("include", text="Keep")
-        self.tree.heading("num", text="#")
-        self.tree.heading("source", text="Source")
-        self.tree.heading("destination", text="Destination")
-        self.tree.heading("reason", text="Reason")
-
-        self.tree.column("include", width=55, anchor=tk.CENTER, stretch=False)
-        self.tree.column("num", width=40, anchor=tk.E, stretch=False)
-        self.tree.column("source", width=210, anchor=tk.W)
-        self.tree.column("destination", width=250, anchor=tk.W)
-        self.tree.column("reason", width=310, anchor=tk.W)
-
-        yscroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        xscroll = ttk.Scrollbar(table_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
-
-        self.tree.grid(row=0, column=0, sticky=tk.NSEW)
-        yscroll.grid(row=0, column=1, sticky=tk.NS)
-        xscroll.grid(row=1, column=0, sticky=tk.EW)
-        table_frame.rowconfigure(0, weight=1)
-        table_frame.columnconfigure(0, weight=1)
-
-        self.tree.bind("<ButtonRelease-1>", self._on_row_click)
-        self.tree.bind("<space>", self._on_space_toggle)
-
-        # --- Agent Tool Trace ---
-        trace_frame = ttk.LabelFrame(container, text="Agent Tool Trace", padding=6)
-        trace_frame.pack(fill=tk.X, pady=(8, 0))
+        # Live tool trace
+        tk.Label(
+            self.plan_tab,
+            text="agent tool trace",
+            bg=BG,
+            fg=MUTED,
+            font=self.font_small,
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(14, 4))
 
         self.trace_text = tk.Text(
-            trace_frame,
-            height=6,
+            self.plan_tab,
+            height=5,
             wrap=tk.WORD,
             state=tk.DISABLED,
-            font=("Menlo", 11),
+            bg=BG,
+            fg=MUTED,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            font=self.font_small,
+            padx=0,
+            pady=2,
         )
-        trace_scroll = ttk.Scrollbar(trace_frame, orient=tk.VERTICAL, command=self.trace_text.yview)
-        self.trace_text.configure(yscrollcommand=trace_scroll.set)
-        self.trace_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        trace_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.trace_text.pack(fill=tk.X)
 
-        # --- Status Bar ---
-        status_frame = ttk.Frame(container)
-        status_frame.pack(fill=tk.X, pady=(8, 0))
+        # Bottom bar
+        bottom = tk.Frame(self.plan_tab, bg=BG)
+        bottom.pack(fill=tk.X, pady=(12, 0))
 
-        self.progress = ttk.Progressbar(status_frame, mode="indeterminate", length=140)
-        self.progress.pack(side=tk.RIGHT)
+        tk.Label(
+            bottom,
+            textvariable=self.status_var,
+            bg=BG,
+            fg=MUTED,
+            font=self.font_small,
+            anchor=tk.W,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Label(status_frame, textvariable=self.status_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.undo_btn = FlatButton(bottom, text="undo", command=self._undo_last_run, font=self.font_ui)
+        self.undo_btn.set_enabled(False)
+        self.undo_btn.pack(side=tk.RIGHT)
 
-    # --- Helpers ---
+        self.apply_btn = FlatButton(
+            bottom, text="apply selected", command=self._apply_selected, font=self.font_ui
+        )
+        self.apply_btn.set_enabled(False)
+        self.apply_btn.pack(side=tk.RIGHT, padx=(0, 12))
 
-    def _browse_folder(self) -> None:
-        chosen = filedialog.askdirectory(initialdir=self.target_var.get() or str(Path.home()))
-        if chosen:
-            self.target_var.set(chosen)
+    # ------------------------------------------------------------------
+    # Plan Helpers & Actions
+    # ------------------------------------------------------------------
 
-    def _load_models_async(self) -> None:
-        def worker() -> None:
-            try:
-                client = _get_ollama()
-                resp = client.list()
-                raw_models = resp.get("models", []) if isinstance(resp, dict) else getattr(resp, "models", [])
-                names = sorted({n for m in raw_models if (n := _extract_model_name(m))})
-                if names:
-                    self.after(0, lambda: self.model_combo.configure(values=names))
-            except Exception:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _set_busy(self, busy: bool, status: Optional[str] = None) -> None:
+    def _set_busy(self, busy: bool, status: str) -> None:
         self._busy = busy
-        state = tk.DISABLED if busy else tk.NORMAL
-        self.plan_btn.configure(state=state)
-        self.browse_btn.configure(state=state)
+        self.select_btn.set_enabled(not busy)
+        self.rerun_btn.set_enabled(not busy)
         if busy:
-            self.apply_btn.configure(state=tk.DISABLED)
-            self.select_all_btn.configure(state=tk.DISABLED)
-            self.select_none_btn.configure(state=tk.DISABLED)
-            self.undo_btn.configure(state=tk.DISABLED)
-            self.progress.start(10)
+            self.apply_btn.set_enabled(False)
+            self.undo_btn.set_enabled(False)
         else:
-            self.progress.stop()
-            self._refresh_plan_buttons()
+            self._refresh_apply_button()
             self._refresh_undo_button()
-        if status is not None:
-            self.status_var.set(status)
+        self.status_var.set(status.lower())
 
-    def _refresh_plan_buttons(self) -> None:
-        has_plan = bool(self.plan) and not self._busy
-        has_selected = any(self.checked) and not self._busy
-        self.select_all_btn.configure(state=tk.NORMAL if has_plan else tk.DISABLED)
-        self.select_none_btn.configure(state=tk.NORMAL if has_plan else tk.DISABLED)
-        self.apply_btn.configure(state=tk.NORMAL if has_selected else tk.DISABLED)
+    def _refresh_apply_button(self) -> None:
+        self.apply_btn.set_enabled(any(self.checked) and not self._busy)
 
     def _refresh_undo_button(self) -> None:
-        if self._busy:
-            self.undo_btn.configure(state=tk.DISABLED)
-            return
-        target = Path(self.target_var.get().strip())
-        has_undo = target.is_dir() and (target / UNDO_LOG_NAME).exists()
-        self.undo_btn.configure(state=tk.NORMAL if has_undo else tk.DISABLED)
-
-    def _render_plan(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        for idx, (item, keep) in enumerate(zip(self.plan, self.checked), start=1):
-            mark = "[x]" if keep else "[ ]"
-            self.tree.insert(
-                "",
-                tk.END,
-                iid=str(idx - 1),
-                values=(mark, idx, item.source, item.destination, item.reason),
-            )
-        self._refresh_plan_buttons()
-        if self.plan:
-            selected_count = sum(self.checked)
-            self.status_var.set(f"Proposed {len(self.plan)} moves ({selected_count} selected).")
-
-    def _toggle_index(self, idx: int) -> None:
-        if 0 <= idx < len(self.checked):
-            self.checked[idx] = not self.checked[idx]
-            item = self.plan[idx]
-            mark = "[x]" if self.checked[idx] else "[ ]"
-            self.tree.item(str(idx), values=(mark, idx + 1, item.source, item.destination, item.reason))
-            self._refresh_plan_buttons()
-            self.status_var.set(f"Proposed {len(self.plan)} moves ({sum(self.checked)} selected).")
-
-    def _on_row_click(self, event: tk.Event) -> None:
-        row_id = self.tree.identify_row(event.y)
-        if row_id:
-            self._toggle_index(int(row_id))
-
-    def _on_space_toggle(self, _event: tk.Event) -> None:
-        selected = self.tree.selection()
-        if selected:
-            self._toggle_index(int(selected[0]))
-
-    def _set_all(self, value: bool) -> None:
-        self.checked = [value] * len(self.plan)
-        self._render_plan()
+        has_undo = not self._busy and (self.selected_dir / UNDO_LOG_NAME).exists()
+        self.undo_btn.set_enabled(has_undo)
 
     def _clear_trace(self) -> None:
         self.trace_text.configure(state=tk.NORMAL)
@@ -255,38 +516,54 @@ class OrganizerApp(tk.Tk):
 
     def _append_trace(self, line: str) -> None:
         self.trace_text.configure(state=tk.NORMAL)
-        self.trace_text.insert(tk.END, line + "\n")
+        self.trace_text.insert(tk.END, line.lower() + "\n")
         self.trace_text.see(tk.END)
         self.trace_text.configure(state=tk.DISABLED)
 
-    # --- Actions ---
+    def _render_plan(self) -> None:
+        self.plan_tree.delete(*self.plan_tree.get_children())
+        for idx, (item, keep) in enumerate(zip(self.plan, self.checked)):
+            mark = "[x]" if keep else "[ ]"
+            self.plan_tree.insert(
+                "",
+                tk.END,
+                iid=str(idx),
+                values=(mark, item.source, item.destination, item.reason),
+            )
+        self._refresh_apply_button()
+
+    def _on_plan_row_click(self, event: tk.Event) -> str:
+        row_id = self.plan_tree.identify_row(event.y)
+        if not row_id:
+            return "break"
+        idx = int(row_id)
+        self.checked[idx] = not self.checked[idx]
+        item = self.plan[idx]
+        mark = "[x]" if self.checked[idx] else "[ ]"
+        self.plan_tree.item(row_id, values=(mark, item.source, item.destination, item.reason))
+        self.plan_tree.focus("")
+        self._refresh_apply_button()
+        self.status_var.set(f"{sum(self.checked)} of {len(self.plan)} moves selected.")
+        return "break"
 
     def _start_plan(self) -> None:
-        target = Path(self.target_var.get().strip()).expanduser()
-        if not target.is_dir():
-            messagebox.showerror("Invalid Folder", f"Folder does not exist:\n{target}")
+        if self._busy:
             return
-
-        model = self.model_var.get().strip() or "qwen2.5:7b"
-        instruction = self.instruction_var.get().strip() or None
-        try:
-            limit = max(1, int(self.limit_var.get()))
-        except (ValueError, tk.TclError):
-            limit = 25
+        target = self.selected_dir
+        instruction: Optional[str] = self.instruction_var.get().strip() or None
 
         self.plan = []
         self.checked = []
         self._render_plan()
         self._clear_trace()
-        self._set_busy(True, f"Analyzing {target.name} with {model}...")
+        self._set_busy(True, f"running {DEFAULT_MODEL} on {target.name}...")
 
         def worker() -> None:
             try:
                 plan = run_agent(
                     target_dir=target,
-                    model=model,
+                    model=DEFAULT_MODEL,
                     instruction=instruction,
-                    limit=limit,
                     on_trace=lambda line: self.after(0, lambda msg=line: self._append_trace(msg)),
                 )
                 self.after(0, lambda: self._on_plan_ready(plan))
@@ -298,65 +575,58 @@ class OrganizerApp(tk.Tk):
     def _on_plan_ready(self, plan: list[PlanItem]) -> None:
         self.plan = plan
         self.checked = [True] * len(plan)
-        self._set_busy(False)
         self._render_plan()
-        if not plan:
-            self.status_var.set("No file changes proposed.")
-            messagebox.showinfo("No Changes", "The agent did not propose any file moves.")
+        msg = (
+            f"proposed {len(plan)} move(s). click rows to toggle, then apply selected."
+            if plan
+            else "no file changes proposed."
+        )
+        self._set_busy(False, msg)
 
     def _on_plan_error(self, exc: Exception) -> None:
-        self._set_busy(False, f"Error: {exc}")
-        messagebox.showerror("Agent Error", str(exc))
+        self._set_busy(False, f"error: {exc}")
+        messagebox.showerror("agent error", str(exc).lower())
 
     def _apply_selected(self) -> None:
-        target = Path(self.target_var.get().strip()).expanduser()
         approved = [item for item, keep in zip(self.plan, self.checked) if keep]
         if not approved:
             return
-
         if not messagebox.askyesno(
-            "Confirm Moves",
-            f"Move/rename {len(approved)} file(s) inside:\n{target}?",
+            "confirm moves",
+            f"move/rename {len(approved)} file(s) inside:\n{self.selected_dir}?",
         ):
             return
-
         try:
-            executed = execute_plan(target, approved)
+            executed = execute_plan(self.selected_dir, approved)
         except Exception as exc:
-            messagebox.showerror("Execution Error", str(exc))
-            self.status_var.set(f"Execution failed: {exc}")
+            messagebox.showerror("execution error", str(exc).lower())
+            self.status_var.set(f"execution failed: {exc}".lower())
             return
 
         self.plan = []
         self.checked = []
         self._render_plan()
         self._refresh_undo_button()
-        self.status_var.set(f"Moved {len(executed)} file(s). Undo log saved.")
-        messagebox.showinfo("Done", f"Successfully moved {len(executed)} file(s).")
+        self.status_var.set(f"moved {len(executed)} file(s).")
 
     def _undo_last_run(self) -> None:
-        target = Path(self.target_var.get().strip()).expanduser()
-        if not (target / UNDO_LOG_NAME).exists():
-            messagebox.showinfo("Nothing to Undo", "No undo log found in this folder.")
+        if not (self.selected_dir / UNDO_LOG_NAME).exists():
             self._refresh_undo_button()
             return
-
         if not messagebox.askyesno(
-            "Confirm Undo",
-            f"Revert the last organization run in:\n{target}?",
+            "confirm undo",
+            f"revert the last organization run in:\n{self.selected_dir}?",
         ):
             return
-
         try:
-            undo_last_run(target)
+            undo_last_run(self.selected_dir)
         except Exception as exc:
-            messagebox.showerror("Undo Error", str(exc))
-            self.status_var.set(f"Undo failed: {exc}")
+            messagebox.showerror("undo error", str(exc).lower())
+            self.status_var.set(f"undo failed: {exc}".lower())
             return
 
         self._refresh_undo_button()
-        self.status_var.set("Reverted the last run.")
-        messagebox.showinfo("Undo Complete", "Files have been restored to their previous locations.")
+        self.status_var.set("reverted the last run.")
 
 
 def main() -> None:
