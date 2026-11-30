@@ -1,4 +1,3 @@
-# Pin the base model and inference parameters for consistent tool calling
 FROM qwen2.5:7b
 
 PARAMETER temperature 0.2

@@ -1,1 +1,1 @@
-"""Downloads Folder Organizer Agent package."""
+"""Organizer Agent package."""
