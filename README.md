@@ -1,5 +1,4 @@
-simple agent harness powered by ollama qwen2.5:7b for organizing messy folders
-includes a simple gui or cli command
+A simple agent harness powered by ollama qwen2.5:7b for organizing messy folders, includes a simple GUI or CLI command.
 
 ## Setup
 
