@@ -2,7 +2,16 @@
 """CLI entry point for the Downloads Folder Organizer Agent."""
 
 import argparse
+import sys
 from pathlib import Path
+
+from organizer.agent import ensure_model_available, run_agent
+from organizer.executor import (
+    execute_plan,
+    preview_plan,
+    prompt_user_selection,
+    undo_last_run,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,9 +46,39 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    # TODO: wire up undo_last_run, ensure_model_available, run_agent, preview_plan,
-    # prompt_user_selection, and execute_plan
-    raise NotImplementedError(f"Scaffold only — received args: {args}")
+    target = args.target.expanduser()
+
+    if not target.is_dir():
+        print(f"Error: target folder does not exist: {target}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.undo:
+        undo_last_run(target)
+        return
+
+    try:
+        ensure_model_available(args.model)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    plan = run_agent(
+        target_dir=target,
+        model=args.model,
+        instruction=args.instruction,
+        limit=args.limit,
+    )
+    preview_plan(plan)
+    if not plan:
+        return
+
+    approved = prompt_user_selection(plan)
+    if not approved:
+        print("No changes applied.")
+        return
+
+    executed = execute_plan(target, approved)
+    print(f"Applied {len(executed)} change(s). Run with --undo to revert.")
 
 
 if __name__ == "__main__":
