@@ -131,6 +131,22 @@ class OrganizerApp(tk.Tk):
         self.tree.bind("<ButtonRelease-1>", self._on_row_click)
         self.tree.bind("<space>", self._on_space_toggle)
 
+        # --- Agent Tool Trace ---
+        trace_frame = ttk.LabelFrame(container, text="Agent Tool Trace", padding=6)
+        trace_frame.pack(fill=tk.X, pady=(8, 0))
+
+        self.trace_text = tk.Text(
+            trace_frame,
+            height=6,
+            wrap=tk.WORD,
+            state=tk.DISABLED,
+            font=("Menlo", 11),
+        )
+        trace_scroll = ttk.Scrollbar(trace_frame, orient=tk.VERTICAL, command=self.trace_text.yview)
+        self.trace_text.configure(yscrollcommand=trace_scroll.set)
+        self.trace_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        trace_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
         # --- Status Bar ---
         status_frame = ttk.Frame(container)
         status_frame.pack(fill=tk.X, pady=(8, 0))
@@ -232,6 +248,17 @@ class OrganizerApp(tk.Tk):
         self.checked = [value] * len(self.plan)
         self._render_plan()
 
+    def _clear_trace(self) -> None:
+        self.trace_text.configure(state=tk.NORMAL)
+        self.trace_text.delete("1.0", tk.END)
+        self.trace_text.configure(state=tk.DISABLED)
+
+    def _append_trace(self, line: str) -> None:
+        self.trace_text.configure(state=tk.NORMAL)
+        self.trace_text.insert(tk.END, line + "\n")
+        self.trace_text.see(tk.END)
+        self.trace_text.configure(state=tk.DISABLED)
+
     # --- Actions ---
 
     def _start_plan(self) -> None:
@@ -250,6 +277,7 @@ class OrganizerApp(tk.Tk):
         self.plan = []
         self.checked = []
         self._render_plan()
+        self._clear_trace()
         self._set_busy(True, f"Analyzing {target.name} with {model}...")
 
         def worker() -> None:
@@ -259,6 +287,7 @@ class OrganizerApp(tk.Tk):
                     model=model,
                     instruction=instruction,
                     limit=limit,
+                    on_trace=lambda line: self.after(0, lambda msg=line: self._append_trace(msg)),
                 )
                 self.after(0, lambda: self._on_plan_ready(plan))
             except Exception as exc:

@@ -41,6 +41,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Undo the last organization run in the target folder",
     )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Hide live agent tool-call tracing output",
+    )
     return parser.parse_args()
 
 
@@ -67,6 +73,7 @@ def main() -> None:
         model=args.model,
         instruction=args.instruction,
         limit=args.limit,
+        verbose=not args.quiet,
     )
     preview_plan(plan)
     if not plan:

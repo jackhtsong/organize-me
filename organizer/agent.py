@@ -1,9 +1,10 @@
 """ReAct tool-calling agent loop backed by a local Ollama model."""
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 try:
     import ollama
@@ -171,16 +172,44 @@ def _dispatch_tool(
         return json.dumps({"error": str(exc)})
 
 
+def _format_args(args: dict[str, Any]) -> str:
+    return ", ".join(f"{k}={v!r}" for k, v in args.items())
+
+
+def _summarize_tool_output(name: str, output: str) -> str:
+    if name in {"list_files", "list_existing_folders"}:
+        try:
+            data = json.loads(output)
+            if isinstance(data, list):
+                if name == "list_files":
+                    return f"{len(data)} file(s)"
+                return f"{len(data)} folder(s): {data}"
+        except json.JSONDecodeError:
+            pass
+    single_line = " ".join(output.split())
+    if len(single_line) > 100:
+        return single_line[:97] + "..."
+    return single_line
+
+
 def run_agent(
     target_dir: Path,
     model: str = "qwen2.5:7b",
     instruction: Optional[str] = None,
     limit: int = 25,
     max_steps: int = 12,
+    verbose: bool = False,
+    on_trace: Optional[Callable[[str], None]] = None,
 ) -> list[PlanItem]:
     """Run the ReAct tool-calling loop until `submit_plan` is called or `max_steps` is hit."""
     root = Path(target_dir)
     tools = get_tool_schemas()
+
+    def emit(line: str) -> None:
+        if verbose:
+            print(line, flush=True)
+        if on_trace is not None:
+            on_trace(line)
 
     user_prompt = f"Organize up to {limit} newest files in the target folder."
     if instruction:
@@ -192,8 +221,12 @@ def run_agent(
     ]
 
     client = _get_ollama()
-    for _ in range(max_steps):
+    for step in range(1, max_steps + 1):
+        t0 = time.perf_counter()
+        emit(f"[step {step}/{max_steps}] Calling {model}...")
         response = client.chat(model=model, messages=messages, tools=tools)
+        llm_elapsed = time.perf_counter() - t0
+
         message = (
             response["message"] if isinstance(response, dict) else response.message
         )
@@ -206,6 +239,16 @@ def run_agent(
         )
 
         if not tool_calls:
+            raw_content = (
+                message.get("content", "")
+                if isinstance(message, dict)
+                else getattr(message, "content", "") or ""
+            )
+            snippet = " ".join(str(raw_content).split())[:80]
+            emit(
+                f"  [no tool call] ({llm_elapsed:.2f}s) "
+                f"{snippet or '(empty response)'} -> nudging model"
+            )
             messages.append(
                 {
                     "role": "user",
@@ -217,6 +260,7 @@ def run_agent(
             )
             continue
 
+        emit(f"  [model] {len(tool_calls)} tool call(s) ({llm_elapsed:.2f}s)")
         for tool_call in tool_calls:
             fn = (
                 tool_call["function"]
@@ -232,9 +276,16 @@ def run_agent(
             args = _parse_tool_arguments(raw_args)
 
             if name == "submit_plan":
-                return _extract_plan_items(args)
+                plan = _extract_plan_items(args)
+                emit(f"  -> submit_plan({len(plan)} item(s))")
+                return plan
 
+            emit(f"  -> {name}({_format_args(args)})")
+            t_tool = time.perf_counter()
             tool_output = _dispatch_tool(root, name, args, default_limit=limit)
+            tool_ms = (time.perf_counter() - t_tool) * 1000
+            emit(f"     <- {_summarize_tool_output(name, tool_output)} ({tool_ms:.0f}ms)")
             messages.append({"role": "tool", "content": tool_output})
 
+    emit(f"[done] Reached max_steps ({max_steps}) without submit_plan.")
     return []
